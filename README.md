@@ -26,8 +26,8 @@ project/
 │   ├── train_eval_n5.py                      # 3-seed N=5 Transformer training, ablations & --merge_val
 │   ├── evaluate_classical_obb.py             # Classical PCA/OBB & Hybrid Oracle Pedicel baselines
 │   ├── evaluate_calyx_protocol.py            # Calyx-visibility & reference-view occlusion recovery
-│   ├── generate_report_plots.py              # 300-DPI publication figures for Sections 4.1 & 4.2
-│   └── explore_two_stream_models.ipynb       # Qualitative OBB & calyx-regime inspection notebook
+│   └──  generate_report_plots.py              # 300-DPI publication figures for Sections 4.1 & 4.2
+│   
 ├── tests/
 │   ├── test_data_pipeline.py                 # Raycasting, border-sliver rejection & dataset split tests
 │   ├── test_losses_metrics_and_classical.py  # SO(3) 6D round-trip, exact 3D OBB IoU & classical tests
