@@ -1,13 +1,27 @@
+import argparse
 import json
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 import numpy as np
 import matplotlib.pyplot as plt
 
 
+def _first_existing(*paths: Path) -> Optional[Path]:
+    for p in paths:
+        if p.is_file():
+            return p
+    return None
+
+
 def main() -> None:
-    RUNS_DIR = Path("../runs/final_s41")
-    PLOT_DIR = RUNS_DIR / "plots"
+    parser = argparse.ArgumentParser(description="Generate 300-DPI Section 4.1 & 4.2 report figures")
+    parser.add_argument("--results_dir", type=Path, default=Path("results"), help="Directory containing experiment JSONs")
+    parser.add_argument("--figures_dir", type=Path, default=Path("figures"), help="Output directory for PNG figures")
+    parser.add_argument("--show", action="store_true", help="Display interactive matplotlib windows after saving")
+    args = parser.parse_args()
+
+    RESULTS_DIR = args.results_dir
+    PLOT_DIR = args.figures_dir
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
     plt.rcParams.update(
@@ -23,8 +37,11 @@ def main() -> None:
     # ---- 1. Load Classical + Selected DL Models (Clean 6-Model Option 1) ----
     models: Dict[str, Dict[str, object]] = {}
 
-    classical_path = RUNS_DIR / "classical_results.json"
-    if classical_path.is_file():
+    classical_path = _first_existing(
+        RESULTS_DIR / "classical_obb_test.json",
+        RESULTS_DIR / "classical_results.json",
+    )
+    if classical_path is not None:
         with classical_path.open("r", encoding="utf-8") as f:
             c_data = json.load(f)
         for raw_key, short_label in [
@@ -56,12 +73,14 @@ def main() -> None:
                 },
                 "is_classical": True,
             }
+    else:
+        print(f"Skipping classical (not found in {RESULTS_DIR}): classical_obb_test.json / classical_results.json")
 
     dl_specs = [
-        ("N=1\nTwo-Stream", RUNS_DIR / "n1_baseline" / "n1_results.json"),
-        ("N=5\nw/o Pose PE", RUNS_DIR / "n5_no_pose_pe" / "n5_results.json"),
-        ("N=5\nVar-Win 4L\n(64×64)", RUNS_DIR / "n5_var_window_layers4" / "n5_results.json"),
-        ("N=5\nVar-Win 8L\n(128×128)", RUNS_DIR / "n5_var_window_layers8" / "n5_results.json"),
+        ("N=1\nTwo-Stream", RESULTS_DIR / "n1_baseline" / "n1_results.json"),
+        ("N=5\nw/o Pose PE", RESULTS_DIR / "n5_no_pose_pe" / "n5_results.json"),
+        ("N=5\nVar-Win 4L\n(64×64)", RESULTS_DIR / "n5_var_window_layers4" / "n5_results.json"),
+        ("N=5\nVar-Win 8L\n(128×128)", RESULTS_DIR / "n5_var_window_layers8" / "n5_results.json"),
     ]
 
     var_window_runs: Dict[str, Dict[str, object]] = {}
@@ -83,6 +102,12 @@ def main() -> None:
         }
 
     print("Loaded models:", [lbl.replace("\n", " ") for lbl in models.keys()])
+    if not models:
+        raise SystemExit(
+            f"No result JSONs found under '{RESULTS_DIR.resolve()}'. "
+            "Run `python train.py` / `python evaluate.py --exp classical_obb` first, "
+            "or pass `--results_dir <path>`."
+        )
 
     # 6 distinct colors: light gray, dark gray, blue, amber, deep teal, rich purple
     PALETTE = ["#9aa0a6", "#5f6368", "#4285f4", "#fbbc04", "#00897b", "#8e24aa"]
@@ -143,7 +168,10 @@ def main() -> None:
     )
     plt.tight_layout()
     fig.savefig(PLOT_DIR / "fig1_overall_comparison.png", dpi=300, bbox_inches="tight")
-    plt.show()
+    if args.show:
+        plt.show()
+    else:
+        plt.close(fig)
 
     # =========================================================================
     # Figure 2: Performance vs. Inter-View Baseline (60 / 100 / 150 mm)
@@ -191,13 +219,16 @@ def main() -> None:
         handles,
         leg_labels,
         loc="upper center",
-        ncol=min(3, len(leg_labels)),
+        ncol=min(3, max(1, len(leg_labels))),
         frameon=False,
         bbox_to_anchor=(0.5, 1.13),
     )
     plt.tight_layout()
     fig.savefig(PLOT_DIR / "fig2_baseline_curves.png", dpi=300, bbox_inches="tight")
-    plt.show()
+    if args.show:
+        plt.show()
+    else:
+        plt.close(fig)
 
     # =========================================================================
     # Figure 3: Zero-Shot View Scaling (N=1 -> 3 -> 5) from Variable-Window Models
@@ -207,6 +238,7 @@ def main() -> None:
         vw_markers = ["o", "^"]
         fig, axes = plt.subplots(1, 4, figsize=(16.0, 3.8))
         for ax, (key, ylabel, scale) in zip(axes, curve_metrics):
+            xs = []
             for idx, (lbl, d) in enumerate(var_window_runs.items()):
                 by_nv = d["aggregate_by_num_views"]
                 nv_items = sorted(by_nv.items(), key=lambda kv: int(kv[0].replace("N=", "")))
@@ -223,7 +255,8 @@ def main() -> None:
                     color=vw_colors[idx % len(vw_colors)],
                     label=lbl,
                 )
-            ax.set_xticks(xs)
+            if xs:
+                ax.set_xticks(xs)
             ax.set_xlabel("Views at Inference (N)")
             ax.set_ylabel(ylabel)
             ax.set_title(ylabel)
@@ -238,14 +271,20 @@ def main() -> None:
         )
         plt.tight_layout()
         fig.savefig(PLOT_DIR / "fig3_view_scaling.png", dpi=300, bbox_inches="tight")
-        plt.show()
+        if args.show:
+            plt.show()
+        else:
+            plt.close(fig)
 
     # =========================================================================
     # Figure 4a & 4b: Calyx-Visibility Scaling & Reference-View Occlusion Recovery
     # =========================================================================
-    cal_n1_path = RUNS_DIR / "calyx_protocol_n1.json"
-    cal_n5_path = RUNS_DIR / "calyx_protocol_n5_var_win_4l.json"
-    if cal_n1_path.is_file() and cal_n5_path.is_file():
+    cal_n1_path = RESULTS_DIR / "calyx_protocol_n1.json"
+    cal_n5_path = _first_existing(
+        RESULTS_DIR / "calyx_protocol_n5_var_win_4l.json",
+        RESULTS_DIR / "calyx_protocol_n5_4l_trainval.json",
+    )
+    if cal_n1_path.is_file() and cal_n5_path is not None:
         with cal_n1_path.open("r", encoding="utf-8") as f:
             p_n1 = json.load(f)
         with cal_n5_path.open("r", encoding="utf-8") as f:
@@ -284,7 +323,10 @@ def main() -> None:
         )
         plt.tight_layout()
         fig.savefig(PLOT_DIR / "fig4a_calyx_view_scaling.png", dpi=300, bbox_inches="tight")
-        plt.show()
+        if args.show:
+            plt.show()
+        else:
+            plt.close(fig)
 
         # Figure 4b: Reference-View Occlusion Recovery (C_5 Occluded vs. Visible)
         bar_specs = [
@@ -335,7 +377,10 @@ def main() -> None:
         fig.suptitle("Reference-View Occlusion Recovery: N=1 vs. N=5 Var-Win 4L", fontsize=12.5, y=1.02)
         plt.tight_layout()
         fig.savefig(PLOT_DIR / "fig4b_occlusion_recovery.png", dpi=300, bbox_inches="tight")
-        plt.show()
+        if args.show:
+            plt.show()
+        else:
+            plt.close(fig)
 
     print(f"Saved all plots to {PLOT_DIR.resolve()}")
 
