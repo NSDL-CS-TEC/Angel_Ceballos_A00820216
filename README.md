@@ -131,6 +131,6 @@ python evaluate.py --config config.yaml --exp report_plots
 
 ## Documentation (`docs/`)
 
-* **[docs/two\_stream\_dataset\_spec.md](https://www.google.com/search?q=./docs/two_stream_dataset_spec.md)** — Coordinate frames, Open3D raycasting cache builder, `.npz` schema, and `TwoStreamMultiViewDataset` tensor specification.
-* **[docs/metrics\_and\_loss\_summary.md](https://www.google.com/search?q=./docs/metrics_and_loss_summary.md)** — 12-parameter OBB parameterization, `CompositePoseLoss` (Smooth-L1 + `atan2` Geodesic $`SO(3)`$), and OBB-native evaluation metrics.
-* **[docs/two\_stream\_models\_and\_experiments.md](https://www.google.com/search?q=./docs/two_stream_models_and_experiments.md)** — Two-Stream Transformer architecture, parameter counts, augmentations, evaluation protocols, and full 3-seed benchmark tables (Sections 4.1 & 4.2).
+* **[docs/two\_stream\_dataset\_spec.md](./docs/two_stream_dataset_spec.md)** — Coordinate frames, Open3D raycasting cache builder, `.npz` schema, and `TwoStreamMultiViewDataset` tensor specification.
+* **[docs/metrics\_and\_loss\_summary.md](./docs/metrics_and_loss_summary.md)** — 12-parameter OBB parameterization, `CompositePoseLoss` (Smooth-L1 + `atan2` Geodesic $`SO(3)`$), and OBB-native evaluation metrics.
+* **[docs/two\_stream\_models\_and\_experiments.md](./docs/two_stream_models_and_experiments.md)** — Two-Stream Transformer architecture, parameter counts, augmentations, evaluation protocols, and full 3-seed benchmark tables (Sections 4.1 & 4.2).
