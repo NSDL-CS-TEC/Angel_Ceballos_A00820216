@@ -1,6 +1,6 @@
 # Two-Stream Multi-View Tomato Pose & 3D BBox Data Pipeline Specification
 
-This document describes the end-to-end data pipeline across `scene_loader.py`, `scene_projector.py`, `instance_cache_builder.py`, and `two_stream_dataset.py`—covering coordinate frames, raw scene inputs, per-instance `.npz` caches, `TwoStreamMultiViewDataset` parameters, and all model input/output tensors.
+This document describes the end-to-end data pipeline across `src/scene_loader.py`, `src/scene_projector.py`, `src/instance_cache_builder.py`, and `src/two_stream_dataset.py`—covering coordinate frames, raw scene inputs, per-instance `.npz` caches, `TwoStreamMultiViewDataset` parameters, and all model input/output tensors.
 
 ---
 
@@ -12,15 +12,15 @@ This document describes the end-to-end data pipeline across `scene_loader.py`, `
 | **Camera (`C_i`, `C_N`)** | Optical center of view `i` (or reference view `N`) | `+X` right, `+Y` down, `+Z` forward into scene (OpenCV/COLMAP) | meters in `.npz` (`T_cw`), **mm** in Dataset outputs |
 | **Original Scan (`orig`)** | Raw `mesh.obj` scan origin | Arbitrary scanner orientation | meters |
 | **Aligned Object (`obj`)** | Pedicel–calyx joint (`T_align`) | `+Z` up along stem; `X/Y` inherited from scan | **mm** in `verts_obj_mm` |
-| **Canonical Object (`canon`)** | Pedicel–calyx joint (`T_align`) | `+Z` up along stem, `+X` facing $C_N$, `+Y = Z × X` (lateral gripper width) | **mm** in `gt_dims_mm`, `gt_bbox_offset_mm` |
+| **Canonical Object (`canon`)** | Pedicel–calyx joint (`T_align`) | `+Z` up along stem, `+X` facing $`C_N`$, `+Y = Z × X` (lateral gripper width) | **mm** in `gt_dims_mm`, `gt_bbox_offset_mm` |
 
 ### Frame Transform Chain
-1. **`T_align` sandwich (World $\leftrightarrow$ Aligned Object):**
-   - Mesh points: $\mathbf{p}_{\text{aligned}} = T_{\text{align}} \, \mathbf{p}_{\text{orig}}$ (in `load_aligned_mesh`, `T_align.json` translation is scaled by `scale = 0.985`).
-   - Pose matrix: $T_{w,\text{aligned}} = T_{w,\text{orig}} \, T_{\text{align}}^{-1}$ (in `load_aligned_T_wo`).
-   - In world space they cancel out: $T_{w,\text{aligned}} \, \mathbf{p}_{\text{aligned}} = T_{w,\text{orig}} \, \mathbf{p}_{\text{orig}}$.
-2. **`R_canon` sandwich (Aligned Object $\leftrightarrow$ Canon $\leftrightarrow$ $C_N$):**
-   - $T_{C_N,\text{obj}} = T_{cw,\text{ref}} \, T_{w,\text{aligned}}$, with rotation $R_0 = (T_{C_N,\text{obj}})_{:3,:3}$ (`aligned_obj -> C_N`) and joint translation `gt_t_mm`.
+1. **`T_align` sandwich (World ↔ Aligned Object):**
+   - Mesh points: $`\mathbf{p}_{\text{aligned}} = T_{\text{align}} \, \mathbf{p}_{\text{orig}}`$ (in `load_aligned_mesh`, `T_align.json` translation is scaled by `scale = 0.985`).
+   - Pose matrix: $`T_{w,\text{aligned}} = T_{w,\text{orig}} \, T_{\text{align}}^{-1}`$ (in `load_aligned_T_wo`).
+   - In world space they cancel out: $`T_{w,\text{aligned}} \, \mathbf{p}_{\text{aligned}} = T_{w,\text{orig}} \, \mathbf{p}_{\text{orig}}`$.
+2. **`R_canon` sandwich (Aligned Object ↔ Canon ↔ $`C_N`$):**
+   - $`T_{C_N,\text{obj}} = T_{cw,\text{ref}} \, T_{w,\text{aligned}}`$, with rotation $`R_0 = (T_{C_N,\text{obj}})_{:3,:3}`$ (`aligned_obj -> C_N`) and joint translation `gt_t_mm`.
    - `_canonicalize_xy_to_camera` keeps `+Z` (`z_obj`) fixed, projects `-t` onto the plane orthogonal to `z_obj` to define `+X` (`x_obj`), and sets `y_obj = z_obj × x_obj`, forming `R_canon` (`canon -> C_N`).
    - `R_obj_to_canon = R_canon.T @ R_0` applies the pure Z-rotation `aligned_obj -> canon` to `verts_obj_mm` before taking `min`/`max` for `gt_dims_mm` and `gt_bbox_offset_mm`.
 
@@ -53,7 +53,7 @@ Expected directory layout under `scene_dir`:
 * `min_depth_inliers = 32`: Minimum valid (`depth > 0`) pixels inside the mask.
 * `median_thresh_mm = 25.0`: Depth outlier gate (`|z - median(z)| <= 25.0 mm`).
 * `cache_points = 512`: Points sampled per frame into `pts_ci_mm`.
-* `crop_size = 64`, `pad_ratio = 0.10`: Square-padded masked RGB crop size.
+* `crop_size = 64` (or `128` for `data_128`), `pad_ratio = 0.10`: Square-padded masked RGB crop size.
 * `scale = 0.985`, `calyx_in_mm = True`: Mesh and calyx scale factors.
 * `train_ratio = 0.70`, `val_ratio = 0.15` (remainder `test`): Deficit-balanced split grouped by `cluster/tom_id` via `scene_to_cluster` to prevent physical tomato leakage across splits.
 
@@ -61,7 +61,7 @@ Expected directory layout under `scene_dir`:
 
 | Key | Shape | Dtype | Units / Frame | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `rgb_crops` | `(T, 64, 64, 3)` | `uint8` | `[0, 255]` | Background-masked, square-padded RGB crops |
+| `rgb_crops` | `(T, H, W, 3)` | `uint8` | `[0, 255]` | Background-masked, square-padded RGB crops (`H=W=64` or `128`) |
 | `bbox_rays` | `(T, 4)` | `float32` | Normalized rays | `(cx_ray, cy_ray, side/fx, side/fy)` in camera `C_i` |
 | `pts_ci_mm` | `(T, 512, 3)` | `float32` | `C_i` (mm) | Back-projected depth points (body + calyx) |
 | `pts_is_body` | `(T, 512)` | `bool` | — | `True` if pixel hit `body_vis`, `False` if `cal_vis` |
@@ -81,10 +81,10 @@ Expected directory layout under `scene_dir`:
 | :--- | :--- | :--- |
 | `split_dir` | — | Directory containing `{split}/*.npz` caches |
 | `window_size` | `5` | Number of views `N` per sample (slot `-1` is reference `C_N`) |
-| `num_points` | `256` | Number of depth points `M` subsampled per view |
+| `num_points` | `512` | Number of depth points `M` subsampled per view |
 | `is_train` | `True` | `True`: random instance/baseline/anchor/permutation; `False`: deterministic eval windows |
-| `baseline_range_mm` | `(10.0, 45.0)` | Min inter-frame camera baseline sampled uniformly during training |
-| `eval_baselines_mm` | `(15.0, 30.0)` | Fixed baselines used to build deterministic val/test windows |
+| `baseline_range_mm` | `(40.0, 160.0)` | Min inter-frame camera baseline sampled uniformly during training |
+| `eval_baselines_mm` | `(60.0, 100.0, 150.0)` | Fixed baselines used to build deterministic val/test windows |
 | `samples_per_epoch` | `2000` | Virtual epoch length when `is_train=True` |
 | `permute_context` | `True` | Shuffles the `N - 1` context views during training |
 | `swap_anchor` | `True` | Randomly picks any of the `N` views as reference `C_N` (slot `-1`) |
@@ -95,7 +95,7 @@ Expected directory layout under `scene_dir`:
 #### Model Inputs & Metadata
 | Key | Shape (single / batch) | Dtype | Frame / Units | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `rgb` | `(N, 3, 64, 64)` / `(B, N, 3, 64, 64)` | `float32` | `[0.0, 1.0]` | Normalized RGB crops for Stream 1 (2D CNN) |
+| `rgb` | `(N, 3, H, W)` / `(B, N, 3, H, W)` | `float32` | `[0.0, 1.0]` | Normalized RGB crops for Stream 1 (2D CNN) |
 | `bbox_rays` | `(N, 4)` / `(B, N, 4)` | `float32` | Normalized rays | Crop center ray & angular size `(cx_ray, cy_ray, w_ray, h_ray)` |
 | `pcd_cN` | `(N, M, 3)` / `(B, N, M, 3)` | `float32` | `C_N` (mm) | Depth points transformed into reference camera `C_N` for Stream 2 |
 | `pcd_is_body` | `(N, M)` / `(B, N, M)` | `bool` | — | `True` for tomato body points, `False` for calyx (for body-only baselines) |
@@ -120,15 +120,15 @@ Expected directory layout under `scene_dir`:
   obb_center_cN = gt_t_mm + R_canon @ gt_bbox_offset_mm
   obb = o3d.geometry.OrientedBoundingBox(obb_center_cN, R_canon, gt_dims_mm)
   ```
-* **2D Projection onto the `64×64` `C_N` Crop (using `bbox_rays[-1]`):**
+* **2D Projection onto the `C_N` Crop (using `bbox_rays[-1]` and `H = rgb.shape[-1]`):**
   For any 3D point `(X, Y, Z)` in `C_N` (`Z > 0`) and `(bx, by, bw, bh) = bbox_rays[-1]`:
   ```python
-  u = ((X / Z - bx) / bw + 0.5) * 64.0
-  v = ((Y / Z - by) / bh + 0.5) * 64.0
+  u = ((X / Z - bx) / bw + 0.5) * H
+  v = ((Y / Z - by) / bh + 0.5) * H
   ```
 * **Classical Body-Only PCA/OBB Baseline:**
   ```python
   pts_1view = pcd_cN[-1][pcd_is_body[-1]]
   pts_5view = pcd_cN.reshape(-1, 3)[pcd_is_body.reshape(-1)]
   ```
-* **Residual Translation Target (recommended for training):** Let `p_bar = pcd_cN.mean(dim=(1, 2))` and train the network to predict `delta_t = gt_t_mm - p_bar` so the target stays small and depth-invariant.
+* **Residual Translation Target (used in training):** Let `p_bar = pcd_cN.mean(dim=(1, 2))` and train the network to predict `delta_t = gt_t_mm - p_bar` so the target stays small and depth-invariant.
