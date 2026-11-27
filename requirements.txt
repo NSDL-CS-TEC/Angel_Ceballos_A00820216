@@ -1,0 +1,8 @@
+matplotlib==3.9.4
+ipykernel==6.29.5
+natsort==8.4.0
+numpy==1.26.4
+open3d==0.18.0
+opencv_contrib_python==4.9.0.80
+pytest==8.4.2
+PyYAML==6.0.1
