@@ -1,0 +1,493 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage[font=footnotesize]{caption}
+\usepackage[font=footnotesize]{subcaption}
+
+\definecolor{primary}{RGB}{24, 90, 168}
+\definecolor{slate}{RGB}{72, 84, 96}
+\definecolor{boxbg}{RGB}{244, 247, 251}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=primary,
+    citecolor=primary,
+    urlcolor=primary
+}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{3pt}\noindent\colorbox{boxbg}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2pt}%
+    }%
+  }\vspace{3pt}%
+}
+
+\begin{document}
+
+\title{Two-Stream Late-Fusion Multi-View Transformer for 12-Parameter Pedicel-Aligned 3D Tomato Pose Initialization}
+
+\author{
+  \IEEEauthorblockN{\'Angel Fernando Ceballos Espinoza}
+  \IEEEauthorblockA{Final Project: TC6032.570\\
+  Tecnol\'ogico de Monterrey\\
+  \texttt{A00820216@tec.mx}}
+}
+
+\maketitle
+
+\begin{abstract}
+Autonomous robotic tomato harvesting requires accurate 3D pose and physical extent estimation around the pedicel--calyx junction to plan collision-free cutting, snapping, and grasping trajectories. While offline multi-view Genetic Algorithm (GA) and differentiable Soft Rasterization pipelines yield high-precision ground-truth poses, their iterative rendering cost prohibits real-time initialization, and single-shot ($N{=}1$) RGB-D perception degrades under foliage occlusion and slanted-surface stereo disparity artifacts. Addressing a core PhD thesis sub-objective, we present a feed-forward \textbf{Two-Stream Late-Fusion Multi-View Transformer} that predicts a 12-parameter pedicel-aligned 3D Oriented Bounding Box (OBB) directly in the latest camera coordinate frame $C_N$ from $N{=}5$ calibrated stereo RGB-D observations and relative camera pose priors. By decoupling a spatial-preserving ImageNet-pretrained ResNet-18 visual stream from a shared-centroid PointNet geometric stream operating on $C_N$-aligned point clouds, and injecting relative extrinsics via a continuous pose positional embedding $\phi_{\text{pos}}(\tau_{i\to N})$, the model aggregates complementary viewpoints without assuming a CAD mesh at inference time. Evaluated across $1{,}668$ test windows spanning 60, 100, and 150\,mm camera baselines on strictly instance-disjoint physical tomatoes (3 seeds), our final variable-window 8-layer model ($128{\times}128$ crops, $8{\times}8$ spatial grid) achieves \textbf{97.6$\pm$0.3\% IoU@0.50}, \textbf{5.53$\pm$0.06\,mm} pedicel error, and \textbf{14.2$\pm$0.1$^\circ$} stem-axis error---outperforming classical multi-view PCA/OBB baselines (6.0\% IoU@0.50, 67.5$^\circ$) and reducing single-shot ($N{=}1$) pedicel error by \textbf{37.9\%} (9.94\,mm $\to$ 6.17\,mm) and stem-axis error by \textbf{6.8$^\circ$} (24.3$^\circ$ $\to$ 17.5$^\circ$) when the calyx is occluded in the reference view $C_N$.
+\end{abstract}
+
+% =========================================================================
+\section{Introduction and Thesis Context}
+\label{sec:intro}
+
+Selective robotic harvesting in commercial greenhouse tomato production requires estimating not only the 3D position of each fruit, but also its 3D orientation and physical extents around the pedicel--calyx junction. Unlike bulk suction picking, non-destructive harvesting requires approaching along the fruit's stem axis to sever the pedicel cleanly---or, in a two-handed (bimanual) robotic setup, enabling one arm to cradle and stabilize the fruit body while the second arm snaps or cuts the pedicel cleanly at the pedicel--calyx junction---retaining the calyx for post-harvest shelf life and avoiding bruising of the fruit body or damage to adjacent trusses \cite{ni2024tomatoposenet}. Simultaneously estimating the pedicel--calyx joint and the 3D offset to the fruit body's geometric centroid provides downstream manipulation planners with both the growing/cutting point and the body-grasping target in a single unified representation.
+
+In our broader doctoral research on robotic tomato perception, high-precision 6-DoF ground-truth poses are constructed offline using a hybrid optimization pipeline: Structure-from-Motion (COLMAP \cite{schonberger2016sfm}) recovers metric stereo camera trajectories, FoundationStereo \cite{wen2025foundationstereo} produces dense depth maps, and a multi-view Genetic Algorithm (GA) coupled with differentiable Soft Rasterization \cite{liu2019softras} jointly optimizes 3D mesh poses against 2D instance silhouettes and 3D point clouds. Although this pipeline produces accurate ground truth, evolutionary search over multi-view mesh projections requires hundreds of forward rendering evaluations per instance and is sensitive to initialization quality.
+
+Consequently, the overarching perception architecture requires a fast, feed-forward \textbf{Phase-1 Pose Initializer}. Rather than relying on a single static frame---which is frequently compromised by leaf or stem occlusions and stereo matching dropouts on curved fruit limbs---a harvesting robot arm naturally acquires a short scanning sweep before committing to a grasp. This project develops, evaluates, and analyzes a multi-view deep learning initializer that fuses $N{=}5$ calibrated stereo RGB-D frames into an actionable 12-parameter pedicel-aligned 3D OBB expressed directly in the robot's current camera frame $C_N$.
+
+% =========================================================================
+\section{Problem Formulation and Hypothesis}
+\label{sec:problem}
+
+\subsection{Thesis Sub-Objective and Motivation}
+\textbf{Project Sub-Objective:} Design, train, and empirically validate a feed-forward multi-view neural initializer that predicts the 12-parameter pedicel-aligned 3D pose and oriented bounding box of a tracked tomato instance in the latest observed camera frame $C_N$ given $N{=}5$ stereo RGB-D observations and relative camera pose priors, without assuming a CAD mesh at test time.
+
+\textbf{Scientific and Engineering Motivation:} Single-shot ($N{=}1$) RGB-D pose estimation in agricultural canopies faces three coupled physical failure modes:
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Foliage and Cluster Occlusion:} Leaves, vines, and neighboring tomatoes frequently obscure the tomato body, calyx, or pedicel in any single viewpoint.
+    \item \textbf{Missing Back-Hemisphere Geometry:} Single-view depth observes only the visible front shell, biasing classical centroid estimators toward the camera and systematically underestimating fruit thickness $d_x$.
+    \item \textbf{Slanted-Surface Stereo Artifacts:} Stereo matching exhibits disparity errors, edge fattening, and depth dropouts near curved fruit limbs and thin sepals due to fronto-parallel window assumptions.
+\end{enumerate}
+Aggregating $N{=}5$ viewpoints scanned across 60--150\,mm camera baselines provides geometric parallax and auxiliary lines of sight to the calyx, while expressing the output directly in $C_N$ yields an immediately executable grasp frame for single-arm cutting, bimanual snapping, or local pose refinement.
+
+\subsection{Input, Conditioning, and Output Spaces}
+We formulate the task as \textbf{supervised multimodal, multi-view spatio-temporal representation learning and geometric regression}. Assume an upstream real-time 2D instance detector and tracker provides instance masks across a sequence of $N$ calibrated left-camera stereo views $\{C_1, \dots, C_N\}$ with intrinsic matrix $K \in \mathbb{R}^{3\times 3}$ and relative camera-to-camera transformations $T_{i \to N} = T_N^{-1} T_i = [R_{i\to N} \mid \mathbf{t}_{i\to N}] \in SE(3)$. For each view $i \in \{1,\dots,N\}$, the input tuple (visualized in Appendix~\ref{app:pipeline_viz}, Figs.~\ref{fig:app_visual}--\ref{fig:app_geom}) consists of:
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Visual Input (Stream 1):} A masked, cropped, and resized RGB patch $I_i \in [0,1]^{3\times H \times W}$ ($H{=}W \in \{64, 128\}$) paired with 4D normalized camera-ray bounding-box metadata
+    \begin{equation}
+        \mathbf{b}_i = \left[\frac{c_x - K_{0,2}}{f_x},\;\frac{c_y - K_{1,2}}{f_y},\;\frac{s}{f_x},\;\frac{s}{f_y}\right]^\top \in \mathbb{R}^4,
+        \label{eq:bbox_ray}
+    \end{equation}
+    which restores the crop's optical-ray direction and angular scale lost during square resizing.
+    \item \textbf{Geometric Input (Stream 2):} A point cloud $P_i^{(N)} \in \mathbb{R}^{M \times 3}$ ($M \in \{256, 512\}$) sampled from median-filtered masked stereo depth pixels $D_i(u,v)$, back-projected via $K^{-1}$, and explicitly transformed into the reference camera frame $C_N$:
+    \begin{equation}
+        \mathbf{x}_i^{(N)}(u,v) = R_{i\to N}\!\left(D_i(u,v)\,K^{-1}\!\begin{bmatrix}u\\v\\1\end{bmatrix}\right) + \mathbf{t}_{i\to N}.
+        \label{eq:cN_transform}
+    \end{equation}
+    \item \textbf{Conditioning Variable:} The 9D relative camera pose prior $\tau_{i\to N} = [\mathbf{t}_{i\to N}^\top,\, \mathbf{r}_{6\text{d}}(R_{i\to N})^\top]^\top \in \mathbb{R}^9$, encoding relative translation (mm) and continuous 6D rotation \cite{zhou2019continuity} of camera $i$ wrt anchor frame $C_N$ (with $\tau_{N\to N} = [\mathbf{0}^\top, 1, 0, 0, 0, 1, 0]^\top$).
+\end{itemize}
+
+\textbf{12-Parameter Output Space (Symmetry-Resolved):} Because tomato fruits are approximately rotationally symmetric around the stem axis ($+\mathbf{z}$), supervising an unconstrained 3D yaw around $+\mathbf{z}$ creates a 360$^\circ$ multimodal ambiguity. Moreover, anchoring the coordinate origin at the pedicel--calyx joint ($T_{\text{align}}$) rather than the fruit geometric center decouples the cutting/snapping point from variable fruit dimensions. We resolve yaw symmetry via \textit{camera-facing XY canonicalization} ($R_{\text{canon}} = [\mathbf{x}_{\text{obj}}, \mathbf{y}_{\text{obj}}, \mathbf{z}_{\text{obj}}]$, illustrated in Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_bbox}): given unit stem axis $\mathbf{z}_{\text{obj}}$ and unit camera-facing ray $\mathbf{v}_{\text{cam}} = -\mathbf{t}/\|\mathbf{t}\|_2$,
+\begin{equation}
+    \mathbf{x}_{\text{obj}} = \frac{\mathbf{v}_{\text{cam}} - (\mathbf{v}_{\text{cam}}^\top \mathbf{z}_{\text{obj}})\mathbf{z}_{\text{obj}}}{\|\mathbf{v}_{\text{cam}} - (\mathbf{v}_{\text{cam}}^\top \mathbf{z}_{\text{obj}})\mathbf{z}_{\text{obj}}\|_2}, \quad
+    \mathbf{y}_{\text{obj}} = \mathbf{z}_{\text{obj}} \times \mathbf{x}_{\text{obj}}.
+    \label{eq:rcanon}
+\end{equation}
+Here $+\mathbf{x}_{\text{obj}}$ locks toward camera $C_N$ and $+\mathbf{y}_{\text{obj}}$ defines the frontoparallel lateral axis corresponding directly to parallel-jaw gripper opening width. Because fruit width and depth depend on $C_N$'s viewing angle and $\mathbf{t}$ sits at $z{=}0$ (the pedicel joint), we predict 15 unconstrained scalars mapped to 12 geometric parameters in $C_N$, explicitly providing both the cutting/snapping anchor and the body-grasping centroid:
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Pedicel--calyx joint} $\hat{\mathbf{t}} \in \mathbb{R}^3$ (mm, 3 DoF): the growing/cutting or bimanual snapping point;
+    \item \textbf{Canonical orientation} $\hat{\mathbf{r}}_{6\text{d}} \in \mathbb{R}^6 \to \hat{R} \in SO(3)$ (3 DoF);
+    \item \textbf{Dynamic 3D OBB extents} $\hat{\mathbf{d}} = (\hat{d}_x, \hat{d}_y, \hat{d}_z) \in \mathbb{R}_+^3$ (mm, 3 DoF), where $\hat{d}_y$ is the lateral gripper opening width;
+    \item \textbf{Pedicel-to-body-center offset} $\hat{\boldsymbol{\delta}} \in \mathbb{R}^3$ (mm, 3 DoF), recovering the fruit body grasping centroid via $\hat{\mathbf{c}}_{\text{obb}} = \hat{\mathbf{t}} + \hat{R}\hat{\boldsymbol{\delta}}$.
+\end{enumerate}
+
+\subsection{Primary Hypothesis and Success Criterion}
+\takeaway{Primary Falsifiable Hypothesis}{Aggregating $N{=}5$ calibrated RGB-D observations transformed into reference frame $C_N$ via a Two-Stream Late-Fusion Multi-View Transformer conditioned on relative camera pose embeddings $\phi_{\text{pos}}(\tau_{i\to N})$ significantly improves 3D OBB IoU, pedicel localization, and stem-axis orientation relative to both classical multi-view PCA/OBB baselines and a matched single-shot ($N{=}1$) Two-Stream baseline---achieving $\ge 20\%$ reduction in pedicel localization error on windows where the calyx is occluded in $C_N$ but visible in auxiliary views.}
+
+\textbf{Success Criterion and Decision Rule:} The hypothesis is supported if 3-seed test-set evaluations across $1{,}668$ windows (60/100/150\,mm baselines) show consistent mean improvements exceeding $1\sigma$ seed variation over the $N{=}1$ baseline on 3D OBB IoU, IoU@0.50, 8-Corner distance, pedicel error, and stem-axis angle, and $\ge 20\%$ pedicel error reduction under the Reference-View Occlusion Recovery protocol.
+
+% =========================================================================
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Single-View RGB-D 6-DoF Pose Estimation.}
+DenseFusion \cite{wang2019densefusion} demonstrated that decoupling 2D convolutional appearance features (ResNet-18 \cite{he2016resnet}) from 3D geometric point features (PointNet \cite{qi2017pointnet}) before feature fusion outperforms naive RGB-D concatenation on cluttered scenes. FoundationPose \cite{wen2024foundationpose} unified model-based and model-free novel-object 6D pose estimation via neural render-and-compare refinement. However, both frameworks assume either a known CAD mesh or dense reference reconstruction and operate primarily from single-view inputs, remaining vulnerable when critical semantic landmarks (such as a tomato calyx) are occluded in the target frame.
+
+\textbf{Multi-View 3D Reasoning and Pose Embeddings.}
+CosyPose \cite{labbe2020cosypose} achieved strong multi-view consistency by matching single-view pose hypotheses across views via object-level bundle adjustment, but relies on known CAD models and iterative optimization. In autonomous driving, PETR \cite{liu2022petr} introduced 3D position-aware embeddings that inject camera geometry directly into multi-view Transformer \cite{vaswani2017attention} tokens. Our architecture adapts this principle to close-range robotic manipulation: we align 3D point clouds explicitly into the target camera frame $C_N$ and encode continuous relative camera extrinsics $\tau_{i\to N}$ using a learned positional embedding $\phi_{\text{pos}}$ paired with continuous 6D rotation representations \cite{zhou2019continuity}.
+
+\textbf{Agricultural Perception for Tomato Harvesting.}
+Recent agricultural perception systems estimate tomato and peduncle poses using RGB-D keypoint detectors such as TomatoPoseNet \cite{ni2024tomatoposenet}. While efficient for unoccluded fruits, single-frame keypoint methods cannot infer the pedicel--calyx junction when foreground leaves obscure the stem in the current camera view. Our work directly addresses this gap by introducing a multi-view Transformer initializer evaluated under an explicit calyx-occlusion recovery protocol without assuming a CAD mesh at inference time.
+
+% =========================================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Data Representation and Pipeline Construction}
+Our data pipeline (\texttt{scene\_loader.py}, \texttt{scene\_projector.py}, \texttt{instance\_cache\_builder.py}, \texttt{two\_stream\_dataset.py}) converts raw COLMAP \cite{schonberger2016sfm} and FoundationStereo \cite{wen2025foundationstereo} recordings into verified per-instance \texttt{.npz} caches:
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Pedicel--Calyx Alignment ($T_{\text{align}}$):} Each tomato's local origin is anchored at the first accepted ring of the pedicel--calyx joint via $N$-ring PCA alignment (\texttt{T\_align.json}, $+\mathbf{z}$ pointing up along the stem; Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_nring}) rather than the variable calyx detachment cavity. A world-preserving transformation maps raw mesh poses via $T_{w,\text{aligned}} = T_{w,o}\, T_{\text{align}}^{-1}$ (converting $T_{\text{align}}$ translation from mm to meters with calibrated mesh scale $0.985$).
+    \item \textbf{Visibility Filtering, Body Masks, \& Border-Sliver Rejection:} Using Open3D \cite{zhou2018open3d} raycasting (\texttt{RaycastingScene}), we project body and calyx meshes to obtain occlusion-aware visible masks and rendered Z-buffers (Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_scene_render}) and expose \texttt{visible\_body\_masks} so body-only point clouds (\texttt{pts\_is\_body}) can be isolated for fair classical baselines while keeping calyx/stem points in \texttt{pcd\_cN} for neural models. To fix false-positive visibility on off-screen border slivers, visibility is multiplied by the fraction of body vertices projecting inside $[0,W){\times}[0,H)$: $v = v_{\text{onscreen}}\cdot f_{\text{in\_frame}}$, retaining frames with $v \ge 0.35$, $\ge 64$ mask pixels, and $\ge 32$ depth inliers. Frames tagged in \texttt{bad\_frames.json} are excluded automatically.
+    \item \textbf{Dynamic Per-View OBB Targets:} We cache $1{,}024$ uniformly sampled body surface points $\mathcal{V}_{\text{obj}}$ (mm, in $T_{\text{align}}$) once per instance. Inside \texttt{TwoStreamMultiViewDataset.\_\_getitem\_\_}, rotating $\mathcal{V}_{\text{obj}}$ by $R_{\text{obj}\to\text{canon}} = R_{\text{canon}}^\top R_0$ computes exact, view-consistent $(\mathbf{d}_{\text{gt}}, \boldsymbol{\delta}_{\text{gt}})$ on the fly.
+    \item \textbf{Depth Outlier Filtering \& Pairwise Baseline Gating:} Depth pixels inside each mask are filtered within $\pm 25\,$mm of the mask median to reject foreground leaf occluders, then back-projected to a 512-point pool per frame (with a $3{\times}3$ eroded body mask labeling \texttt{pts\_is\_body}). Multi-view windows enforce pairwise camera-center distance gating ($\|\mathbf{c}_a - \mathbf{c}_b\|_2 \ge b_{\min}\;\forall a{\neq}b$) to prevent trajectory loop-backs.
+\end{itemize}
+
+\subsection{Two-Stream Late-Fusion Multi-View Architecture}
+Figure~\ref{fig:arch} and Table~\ref{tab:tensors} detail the architecture (\texttt{two\_stream\_model.py}). Decoupling 2D visual features from 3D geometric features prevents slanted-surface stereo disparity artifacts from corrupting pure 2D calyx/sepal textures and preserves contiguous pixel neighborhoods destroyed by unordered point sampling.
+
+\begin{figure*}[!t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\setlength{\fboxsep}{5pt}
+\begin{tabular}{ccccc}
+\fcolorbox{slate!60}{boxbg}{\parbox[c][1.8cm][c]{3.1cm}{\centering\textbf{Inputs (per view $i$)}\\[3pt]RGB Crop $I_i$ + $\mathbf{b}_i$\\[1pt]Cloud $P_i^{(N)}$ ($M{\times}3$)\\[1pt]Rel. Pose $\tau_{i\to N}$ (9-d)}}
+& $\longrightarrow$ &
+\fcolorbox{slate!60}{boxbg}{\parbox[c][1.8cm][c]{4.3cm}{\centering\textbf{Two-Stream Encoder}\\[3pt]S1: ResNet-18 ($4^2$/$8^2$) $\to\mathbb{R}^{128}$\\[1pt]S2: PointNet ($\bar{\mathbf{p}}_{\text{global}}$) $\to\mathbb{R}^{128}$\\[1pt]Modality Drop ($p{=}0.15$)}}
+& $\longrightarrow$ &
+\fcolorbox{primary}{primary!10}{\parbox[c][1.8cm][c]{4.2cm}{\centering\textbf{\color{primary}Multi-View Transformer}\\[3pt]Fuse LN-MLP + $\phi_{\text{pos}}(\tau_{i\to N})$\\[1pt]+ Role Embed (ctx vs.\ $C_N$)\\[1pt]Pre-LN MHA ($L{\in}\{2,4,8\}, H{=}4$)}}
+\end{tabular}
+\\[5pt]
+\fcolorbox{slate!60}{boxbg}{\parbox[c][1.0cm][c]{12.8cm}{\centering\textbf{Reference Readout \& 12-Param Heads:} Anchor token $\mathbf{e}_N^{(L)} \in \mathbb{R}^{128}$ $\to$ 4 MLPs $\to$\\[2pt]$\hat{\mathbf{t}} = \bar{\mathbf{p}}_{\text{global}} + \Delta\hat{\mathbf{t}}$,\; $\hat{\mathbf{r}}_{6\text{d}} \xrightarrow{\text{GS}} \hat{R}\in SO(3)$,\; $\hat{\mathbf{d}} = \text{softplus}(\mathbf{u})+1$,\; $\hat{\boldsymbol{\delta}}$ (in $C_N$).}}
+\caption{Two-Stream Late-Fusion Multi-View Transformer pipeline. All $N$ views share encoder weights and a global multi-view centroid $\bar{\mathbf{p}}_{\text{global}}$ in $C_N$. Relative camera extrinsics $\tau_{i\to N}$ and view-role embeddings are injected before Pre-LN self-attention, and the updated reference token $\mathbf{e}_N^{(L)}$ predicts the 12-parameter OBB directly in $C_N$.}
+\label{fig:arch}
+\end{figure*}
+
+\textbf{Stream 1 (Spatial-Preserving Visual Encoder):}
+An ImageNet-pretrained ResNet-18 \cite{he2016resnet} is adapted by setting \texttt{maxpool = Identity()} so that $64{\times}64$ crops land on a $4{\times}4$ feature map at \texttt{layer4} and $128{\times}128$ crops land on an $8{\times}8$ map. Rather than collapsing spatial layout via global average pooling---which discards where the calyx sits relative to the fruit center---a $1{\times}1$ convolution preserves the full spatial grid ($32{\times}4{\times}4 = 512$-d for $64{\times}64$; $16{\times}8{\times}8 = 1{,}024$-d for $128{\times}128$), concatenates a 32-d MLP embedding of \texttt{bbox\_rays} $\mathbf{b}_i$, and projects to $\mathbf{f}_{\text{vis},i} \in \mathbb{R}^{128}$.
+\textit{Role and Domain-Transfer Limitations of Pretrained Weights:} ImageNet initialization supplies low-level edge, color-contrast, and texture filters essential for distinguishing green sepals from red/unripe fruit skin under limited training instances (27 tomatoes). Because ImageNet lacks close-range greenhouse lighting and metric 3D geometry, we fine-tune the ResNet-18 backbone at a $0.33\times$ differential learning rate to preserve generic edge detectors while adapting higher layers.
+
+\textbf{Stream 2 (Shared-Centroid PointNet Encoder):}
+For multi-view inputs, we compute a shared global centroid $\bar{\mathbf{p}}_{\text{global}} = \frac{1}{NM}\sum_{i,m}\mathbf{x}_{i,m}^{(N)} \in \mathbb{R}^3$ across all $N$ views in $C_N$. Centering every view on $\bar{\mathbf{p}}_{\text{global}}$ and dividing by a fixed scale ($50.0\,$mm) preserves both true metric fruit dimensions and cross-view 3D extent differences (e.g., left vs.\ right fruit cheeks) without per-cloud standard-deviation distortion. A shared per-point MLP ($3{\to}64{\to}128{\to}256$, LayerNorm, GELU) with max-pooling concatenates $\bar{\mathbf{p}}_{\text{global}}/1000$ and projects to $\mathbf{f}_{\text{geo},i} \in \mathbb{R}^{128}$.
+
+\textbf{Late Fusion, Pose PE, and Multi-View Transformer:}
+During training, \textit{mutually exclusive Modality Dropout} ($p{=}0.15$) zeros either $\mathbf{f}_{\text{vis},i}$ ($p{=}0.075$) or $\mathbf{f}_{\text{geo},i}$ ($p{=}0.075$) per view, preventing single-modality co-adaptation. Concatenated features pass through a LayerNorm fusion MLP ($256{\to}256{\to}128$, dropout $0.20$). We then add a continuous relative-pose positional embedding $\phi_{\text{pos}}([\mathbf{t}_{i\to N}/100, \mathbf{r}_{6\text{d}}(R_{i\to N})]) \in \mathbb{R}^{128}$ (2-layer MLP) plus a 2-entry learned role embedding distinguishing context views ($0$) from anchor view $C_N$ ($1$). A Pre-LN Transformer Encoder ($d{=}128$, $H{=}4$ heads, FFN $256$, dropout $0.15$, $L \in \{2, 4, 8\}$) exchanges information across the $N$ tokens.
+
+\textbf{12-Parameter Regression Heads:}
+Reading out the updated anchor token $\mathbf{e}_N^{(L)} \in \mathbb{R}^{128}$, four parallel 2-layer MLPs ($128{\to}64{\to}\text{out}$) predict: (i) translation residual $\Delta\hat{\mathbf{t}}$ yielding translation-equivariant $\hat{\mathbf{t}} = \bar{\mathbf{p}}_{\text{global}} + \Delta\hat{\mathbf{t}}$; (ii) $\hat{\mathbf{r}}_{6\text{d}}$ bias-initialized to identity $[1,0,0,0,1,0]$ and orthonormalized to $\hat{R} \in SO(3)$ via Gram--Schmidt \cite{zhou2019continuity}; (iii) strictly positive dimensions $\hat{\mathbf{d}} = \text{softplus}(\mathbf{u}) + 1.0$ (bias-initialized to $\approx 45\,$mm); and (iv) canonical body offset $\hat{\boldsymbol{\delta}}$.
+
+\begin{table}[!t]
+\centering
+\caption{Tensor shapes and exact parameter counts across model configurations ($N{=}5, M{=}512, d{=}128$).}
+\label{tab:tensors}
+\scriptsize
+\begin{tabularx}{\linewidth}{X l r}
+\toprule
+\textbf{Module / Configuration} & \textbf{Output Shape} & \textbf{Params} \\
+\midrule
+VisualStream (ResNet-18 + $4{\times}4$ / $8{\times}8$) & $(B, 5, 128)$ & 11.26M / 11.32M \\
+PointNetStream ($3{\to}64{\to}128{\to}256$) & $(B, 5, 128)$ & 76,032 \\
+Fusion MLP ($256{\to}256{\to}128$) & $(B, 5, 128)$ & 99,456 \\
+Pose PE $\phi_{\text{pos}}$ + Role Embed & $(B, 5, 128)$ & 9,600 \\
+Pre-LN Transformer (2L / 4L / 8L) & $(B, 5, 128)$ & 0.27M / 0.53M / 1.06M \\
+PoseRegressionHeads (4 MLPs) & $(B, 15) \to 12$ & 33,999 \\
+\midrule
+\textbf{Total: Single-Shot $N{=}1$ ($4{\times}4$)} & -- & \textbf{11,473,743} \\
+\textbf{Total: Multi-View $N{=}5$ (2L, $4{\times}4$)} & -- & \textbf{11,748,559} \\
+\textbf{Total: Multi-View $N{=}5$ (4L, $4{\times}4$)} & -- & \textbf{12,013,519} \\
+\textbf{Total: Multi-View $N{=}5$ (8L, $8{\times}8$)} & -- & \textbf{12,600,751} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Formal Training Objective and Optimization}
+We minimize a composite loss (\texttt{losses\_and\_metrics.py}):
+\begin{equation}
+    \mathcal{L} = w_t \mathcal{L}_t + w_r \mathcal{L}_{SO(3)} + w_d \mathcal{L}_d + w_o \mathcal{L}_o,
+    \label{eq:loss}
+\end{equation}
+where $\mathcal{L}_t, \mathcal{L}_d, \mathcal{L}_o$ are Smooth-$L_1$ losses ($\beta{=}2.0\,$mm; $w_t{=}w_d{=}w_o{=}1.0$) on $\hat{\mathbf{t}}, \hat{\mathbf{d}}, \hat{\boldsymbol{\delta}}$, and $\mathcal{L}_{SO(3)}$ ($w_r{=}10.0$) is a numerically stable geodesic rotation loss in radians avoiding the singular gradient of $\arccos(x)$ as $\theta \to 0$:
+\begin{equation}
+    \mathcal{L}_{SO(3)} = \operatorname{atan2}\!\left(\frac{\|\operatorname{skew}(\hat{R}^\top R_{\text{gt}})\|_F}{\sqrt{2}},\;\frac{\operatorname{tr}(\hat{R}^\top R_{\text{gt}}) - 1}{2}\right).
+    \label{eq:geodesic}
+\end{equation}
+
+\textbf{Optimization and Synchronized Augmentations:}
+Models are trained with AdamW \cite{loshchilov2019adamw} ($\text{lr}{=}3{\times}10^{-4}$, ResNet-18 backbone $0.33\times$, weight decay $10^{-3}$, gradient clipping $\|\nabla\|_2 \le 5.0$), 3-epoch linear warmup ($0.1{\times}{\to}1.0{\times}$) plus cosine decay ($\to 0.01{\times}$) over 100 epochs (2,000 sampled windows/epoch; $B{=}32$ for $N{=}1$, $B{=}16$ for $N{=}5$). Three domain-specific augmentations prevent overfitting on 27 physical tomatoes (verified in Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_aug}):
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Synchronized In-Plane Roll Augmentation} ($\pm 35^\circ$ around camera $+Z$, $p{=}0.75$): Applies $R_z(\theta)$ consistently to RGB crops, \texttt{bbox\_rays}, $P_i^{(N)}$, $\tau_{i\to N}$ ($\mathbf{t}'{=}R_z\mathbf{t}$, $R'{=}R_z R R_z^\top$), and $(\mathbf{t}_{\text{gt}}, R_{\text{gt}})$, preserving camera-locked $+X$ exactly while keeping canonical $(\mathbf{d}_{\text{gt}}, \boldsymbol{\delta}_{\text{gt}})$ invariant.
+    \item \textbf{Foreground-Only Color Jitter} ($p{=}0.75$): GPU-vectorized augmentation applied strictly to non-black foreground pixels (keeping masked background at $0.0$), combining window-consistent hue ($\pm 55^\circ$), brightness ($0.65$--$1.35$), saturation ($0.4$--$1.5$), and grayscale ($p{=}0.15$) with per-view exposure ($0.85$--$1.15$), contrast ($0.80$--$1.20$), and Gaussian noise ($\sigma{=}0.02$).
+    \item \textbf{Variable-Window Training} ($k \in [1, 5]$): Randomly slices the last $k$ views per batch alongside 1.5\,mm Gaussian point jitter, reference-view swapping, and context-view shuffling.
+\end{enumerate}
+
+% =========================================================================
+\section{Experimental Protocol}
+\label{sec:protocol}
+
+\subsection{Dataset and Instance-Disjoint Splits}
+Data were collected across 10 stereo recordings covering 5 physical greenhouse tomato plant clusters (saladette and bola varieties; ripe red and unripe green fruits), yielding 27 unique physical tomatoes. To prevent any geometric memorization across recordings of the same plant, \texttt{assign\_instance\_splits} groups all recordings by physical cluster/tomato ID before deficit-balanced partitioning into \textbf{19 train / 4 val / 4 test} physical tomatoes (38 train / 8 val / 8 test recording-instance \texttt{.npz} caches; merged \texttt{train+val} $= 46$ caches).
+
+Both $N{=}1$ and $N{=}5$ models are evaluated on the exact same deterministic test suite of \textbf{$N{=}1{,}668$ windows} (\texttt{window\_size=5}, $M{=}512$ points) across three camera baseline regimes: \textbf{60\,mm} (643 windows), \textbf{100\,mm} (585 windows), and \textbf{150\,mm} (440 windows), while training uniformly samples baselines in $[40, 160]$\,mm. Per instructor guidance on maximizing limited doctoral training data after hyperparameter selection, we also report a final \texttt{train+val} refit (\texttt{--merge\_val}, 45 epochs) on all 46 non-test caches evaluated on the untouched 8-instance test split.
+
+\subsection{Baselines}
+All baselines share the identical 1,668-window test partition:
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Classical PCA/OBB ($N{=}1$ and $N{=}5$ Fused):} Filters to \texttt{pcd\_is\_body}, deduplicates resampled points (\texttt{np.unique}), extracts the largest Open3D DBSCAN cluster ($\epsilon{=}8.0\,$mm, \texttt{min\_points=4}) + Statistical Outlier Removal ($k{=}16, \sigma{=}1.0$), projects centered points orthogonal to the viewing ray for principal-axis $+\hat{\mathbf{z}}$ estimation, applies $R_{\text{canon}}$, and fits 2\%--98\% quantile OBB extents to resist touching stems. (RANSAC sphere fitting was avoided because elongated saladette varieties would be clipped.)
+    \item \textbf{Hybrid Classical + Oracle Pedicel ($N{=}1$ and $N{=}5$):} Simulates an ideal upstream pedicel detector on the raw cloud by sampling 3D points inside a ground-truth cylinder ($r{=}5\,$mm, $h \in [-2, 25]\,$mm along $+\mathbf{z}_{\text{gt}}$); if $\ge 5$ points exist, estimates $+\hat{\mathbf{z}}$ via stem-patch PCA (oriented outward from $\bar{\mathbf{p}}$) and places $\hat{\mathbf{t}}$ at the 10th percentile along $+\hat{\mathbf{z}}$; otherwise falls back to Pure Classical (Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_classical_fail}).
+    \item \textbf{Single-Shot Two-Stream ($N{=}1$):} Uses the exact same ResNet-18 + PointNet + PoseRegressionHeads architecture (11.47M params) evaluated solely on anchor frame $C_5$.
+\end{enumerate}
+
+\subsection{OBB-Native Metrics and Metric Limitations}
+Because no CAD mesh is assumed for unseen fruit at test time and robotic harvesting requires accurate physical extents alongside stem-axis alignment, we evaluate all methods using OBB-native harvesting metrics (\texttt{losses\_and\_metrics.py}):
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{3D OBB IoU \& IoU@0.50 (Primary):} Exact 3D intersection volume computed via 3D half-space polygon clipping of all 6 box faces and signed tetrahedron summation (with sphere-distance early reject and coplanar-face deduplication).
+    \item \textbf{8-Corner Distance (mm):} Mean Euclidean distance between the 8 ordered predicted and GT box corners.
+    \item \textbf{Pedicel Joint Error (mm) \& Body Center Error (mm):} $\|\hat{\mathbf{t}} - \mathbf{t}_{\text{gt}}\|_2$ and $\|\hat{\mathbf{c}}_{\text{obb}} - (\mathbf{t}_{\text{gt}} + R_{\text{canon}}\boldsymbol{\delta}_{\text{gt}})\|_2$.
+    \item \textbf{Stem-Axis Angle ($^\circ$) \& Gripper Width Error (mm):} $\arccos(\operatorname{clip}(\hat{\mathbf{z}}\cdot\mathbf{z}_{\text{gt}}, -1, 1))$ and $|\hat{d}_y - d_{y,\text{gt}}|$.
+    \item \textbf{Projected CamLockCos (Sanity Check):} Cosine alignment of $\hat{\mathbf{x}}$ with $-\hat{\mathbf{t}}/\|\hat{\mathbf{t}}\|_2$ projected orthogonal to $\hat{\mathbf{z}}$ (GT $= 1.000$ regardless of stem tilt).
+\end{itemize}
+
+\textbf{What Each Metric Does Not Establish:} High 3D OBB IoU and low Body Center Error verify accurate volumetric fruit localization, but do \textit{not} guarantee precise pedicel cutting-point accuracy when a tomato is nearly spherical. Conversely, low Pedicel Joint Error does not establish collision-free grasp feasibility against surrounding stems or trellis wires, nor does any offline perception metric establish closed-loop physical harvesting success on a robotic manipulator.
+
+\subsection{Calyx-Visibility Protocol, Compute, \& Reproducibility}
+To quantify robustness to calyx occlusion, \texttt{evaluate\_calyx\_protocol.py} counts how many views in each test window observe $\ge 5$ 3D points inside the pedicel cylinder ($r{=}8\,$mm, $h \in [-3, 25]\,$mm along $+\mathbf{z}_{\text{gt}}$), stratifying 3-seed results into: (i) \textit{Reference-View Occlusion Recovery} ($C_N$ occluded, $\ge 1$ auxiliary view visible; $\approx 33\%$ of windows), (ii) \textit{$C_N$ Visible} ($\approx 61\%$), and (iii) \textit{Exact 5 Calyx Views} ($\approx 17\%$).
+
+All neural experiments are repeated across 3 random seeds (\texttt{42, 123, 999}), reporting $\text{mean} \pm \text{std}$, on a single consumer NVIDIA GeForce RTX 3060 GPU (12\,GB VRAM). Under the final 45-epoch \texttt{train+val} protocol ($2{,}000$ multi-view windows/epoch, batch size $16$, including full held-out test evaluation), the 4-layer $64{\times}64$ ($4{\times}4$ grid) model trains in approximately $6.8$\,min per seed ($\approx 20$\,min for 3 seeds; $48.2$\,MB checkpoint), while scaling to the 8-layer $128{\times}128$ ($8{\times}8$ grid) model takes approximately $12.7$\,min per seed ($\approx 38$\,min for 3 seeds; $50.5$\,MB checkpoint). Full environment specifications, checkpoint storage policies, and reproduction commands are documented in \texttt{README.md} and \texttt{config.yaml}. Per-worker RNG reseeding (\texttt{seed\_worker}) prevents duplicate dataloader batches, and automated \texttt{pytest} suites (\texttt{test\_data\_pipeline.py}, \texttt{test\_losses\_metrics\_and\_classical.py}, \texttt{test\_two\_stream\_model.py}) verify $SO(3)$ 6D round-trips, border-sliver rejection, exact 3D OBB IoU, and model gradients.
+
+% =========================================================================
+\section{Results}
+\label{sec:results}
+
+\begin{table*}[!t]
+\centering
+\caption{Main test-set benchmark across $N{=}1{,}668$ windows (60/100/150\,mm baselines, $M{=}512$ eval points). Neural rows report 3-seed $\text{mean} \pm \text{std}$ (\texttt{42, 123, 999}). $^*$Oracle Pedicel error is computed only on hit windows (52.0\% for $N{=}1$; 94.1\% for $N{=}5$). Best overall neural results are in \textbf{bold}.}
+\label{tab:main_results}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{X c c c c c c c}
+\toprule
+\textbf{Method / Configuration} & \textbf{IoU $\uparrow$} & \textbf{IoU@0.5 $\uparrow$} & \textbf{Pedicel (mm) $\downarrow$} & \textbf{BodyC (mm) $\downarrow$} & \textbf{Stem ($^\circ$) $\downarrow$} & \textbf{GripW (mm) $\downarrow$} & \textbf{8-Corner (mm) $\downarrow$} \\
+\midrule
+\multicolumn{8}{l}{\textit{Classical \& Hybrid Baselines (Non-Neural)}} \\
+Classical OBB ($N{=}1$) & 0.105 & 0.0\% & -- & 26.82 & 71.1 & 29.75 & 56.66 \\
+Classical OBB ($N{=}5$, fused) & 0.334 & 6.0\% & -- & 17.09 & 67.5 & 21.39 & 49.78 \\
+Hybrid + Oracle Pedicel ($N{=}1$, 52.0\% hit) & 0.123 & 0.0\% & 2.99$^*$ & 25.64 & 43.0 & 23.72 & 45.40 \\
+Hybrid + Oracle Pedicel ($N{=}5$, 94.1\% hit) & 0.351 & 11.3\% & 2.00$^*$ & 16.89 & 17.6 & 13.65 & 26.48 \\
+\midrule
+\multicolumn{8}{l}{\textit{Neural Two-Stream Models (Trained on Train Split: 38 caches, 100 epochs)}} \\
+Single-Shot Two-Stream ($N{=}1$, 64$\times$64) & 0.623$\pm$0.004 & 87.6$\pm$1.1\% & 7.37$\pm$0.26 & 6.47$\pm$0.13 & 17.9$\pm$0.1 & 7.38$\pm$0.38 & 17.96$\pm$0.09 \\
+$N{=}5$ w/o $\phi_{\text{pos}}$ (2L, Fixed) & 0.649$\pm$0.013 & 95.0$\pm$2.4\% & 6.86$\pm$0.55 & 5.80$\pm$0.25 & 17.0$\pm$0.7 & 6.54$\pm$0.63 & 16.84$\pm$0.61 \\
+$N{=}5$ Fixed (2L, 64$\times$64, $4{\times}4$) & 0.641$\pm$0.002 & 96.2$\pm$0.6\% & 6.08$\pm$0.07 & 5.75$\pm$0.06 & 15.3$\pm$0.2 & 7.19$\pm$0.01 & 16.13$\pm$0.02 \\
+$N{=}5$ Fixed (4L, 64$\times$64, $4{\times}4$) & 0.646$\pm$0.011 & 95.9$\pm$2.0\% & 6.09$\pm$0.23 & 5.45$\pm$0.40 & 14.2$\pm$0.4 & 7.30$\pm$0.41 & 15.43$\pm$0.56 \\
+$N{=}5$ Var-Win (2L, 64$\times$64, $4{\times}4$) & 0.654$\pm$0.006 & 96.7$\pm$1.1\% & 6.15$\pm$0.25 & 5.24$\pm$0.13 & 15.8$\pm$1.0 & 6.62$\pm$0.22 & 16.28$\pm$0.78 \\
+$N{=}5$ Var-Win (4L, 64$\times$64, $4{\times}4$) & 0.663$\pm$0.004 & 97.1$\pm$1.1\% & 5.77$\pm$0.24 & 5.12$\pm$0.11 & 15.1$\pm$0.2 & 6.44$\pm$0.47 & 15.47$\pm$0.07 \\
+$N{=}5$ Var-Win (8L, 128$\times$128, $8{\times}8$) & 0.659$\pm$0.016 & 96.8$\pm$0.8\% & 5.82$\pm$0.35 & \textbf{4.98$\pm$0.33} & 14.4$\pm$0.3 & 6.95$\pm$0.87 & 15.07$\pm$0.30 \\
+\midrule
+\multicolumn{8}{l}{\textit{Final Train+Val Refit (46 caches, 45 epochs; Evaluated on Untouched Test Split)}} \\
+Var-Win 4L (64$\times$64, $4{\times}4$) & \textbf{0.667$\pm$0.002} & 97.3$\pm$0.2\% & 5.63$\pm$0.18 & 5.32$\pm$0.17 & 15.0$\pm$0.4 & \textbf{5.88$\pm$0.23} & 15.23$\pm$0.33 \\
+Var-Win 8L (128$\times$128, $8{\times}8$) & 0.662$\pm$0.006 & \textbf{97.6$\pm$0.3\%} & \textbf{5.53$\pm$0.06} & 5.42$\pm$0.13 & \textbf{14.2$\pm$0.1} & 6.26$\pm$0.20 & \textbf{14.93$\pm$0.12} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Empirical Observations (Main Benchmark)}
+Table~\ref{tab:main_results} and Figs.~\ref{fig:overall}--\ref{fig:baselines} summarize the quantitative comparison across all 13 evaluated configurations:
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Classical vs.\ Neural Gap:} Pure classical OBB fitting achieves only 0.105 IoU (0.0\% IoU@0.50) at $N{=}1$ and 0.334 IoU (6.0\% IoU@0.50) when fusing all 5 views, with stem-axis errors exceeding $67^\circ$. Even when granted an oracle pedicel cylinder detector ($N{=}5$, 94.1\% hit rate), classical quantile fitting reaches only 0.351 IoU and 26.48\,mm 8-Corner error. By contrast, even our single-shot $N{=}1$ Two-Stream neural baseline reaches 0.623$\pm$0.004 IoU (87.6$\pm$1.1\% IoU@0.50), 6.47$\pm$0.13\,mm body center error, and 17.9$\pm$0.1$^\circ$ stem-axis error (with CamLockCos $= 0.996$).
+    \item \textbf{Multi-View Transformer Gains over $N{=}1$:} Moving from $N{=}1$ to our $N{=}5$ Var-Win 4L model (train-only) increases IoU@0.50 by $+9.5$ percentage points (87.6\% $\to$ 97.1\%), reduces pedicel error by 21.7\% (7.37\,mm $\to$ 5.77\,mm), cuts body center error by 20.9\% (6.47\,mm $\to$ 5.12\,mm), and lowers 8-Corner error from 17.96\,mm to 15.47\,mm.
+    \item \textbf{Final \texttt{train+val} Refit \& Baseline Scaling:} Refitting on all 46 non-test caches for 45 epochs tightens cross-seed variance and achieves the best overall performance: Var-Win 4L ($64{\times}64$) leads in volumetric IoU (0.667$\pm$0.002) and gripper width error (5.88$\pm$0.23\,mm), while Var-Win 8L ($128{\times}128$, $8{\times}8$ grid) achieves the highest IoU@0.50 (97.6$\pm$0.3\%), lowest pedicel error (5.53$\pm$0.06\,mm; 5.19\,mm at 150\,mm baseline), lowest stem-axis error (14.2$\pm$0.1$^\circ$; 13.6$^\circ$ at 100\,mm baseline), and lowest 8-Corner error (14.93$\pm$0.12\,mm).
+\end{enumerate}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.92\textwidth,height=5.2cm,keepaspectratio]{figures/fig1_overall_comparison.png}
+  \caption{Overall test-set comparison across $N{=}1{,}668$ windows (3-seed mean $\pm$ std on the train-only split). Hatched bars ($^*$) denote Hybrid Classical + Oracle Pedicel error computed strictly on hit windows.}
+  \label{fig:overall}
+\end{figure*}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.96\textwidth,height=3.2cm,keepaspectratio]{figures/fig2_baseline_curves.png}
+  \caption{Performance stratified across 60\,mm, 100\,mm, and 150\,mm inter-view camera baselines. Wider parallax steadily reduces multi-view pedicel error while single-shot ($N{=}1$) and unconditioned ($w/o\;\phi_{\text{pos}}$) models exhibit higher error and variance.}
+  \label{fig:baselines}
+\end{figure*}
+
+\textbf{Interpretation:} The large margin between Hybrid Classical + Oracle Pedicel (0.351 IoU) and neural models ($>0.62$ IoU) demonstrates that even with known stem orientation, classical front-shell depth fitting cannot infer the occluded back hemisphere of a tomato (visualized directly in Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_classical_fail}). Learned visual-geometric priors predict full fruit thickness ($d_x$) and body offset ($\boldsymbol{\delta}$) directly from partial observations.
+
+% =========================================================================
+\section{Ablations and Controlled Comparisons}
+\label{sec:ablations}
+
+\subsection{Pose Positional Embedding $\phi_{\text{pos}}(\tau_{i\to N})$}
+Comparing $N{=}5$ Fixed (2L) with and without $\phi_{\text{pos}}$ isolates the effect of explicit viewing-ray conditioning when 3D points are already aligned in $C_N$. Removing $\phi_{\text{pos}}$ increases pedicel error from $6.08\pm 0.07\,$mm to $6.86\pm 0.55\,$mm ($+12.8\%$), increases stem-axis error from $15.3\pm 0.2^\circ$ to $17.0\pm 0.7^\circ$, and increases cross-seed standard deviation by $7.8\times$ on pedicel localization. \textit{Interpretation:} Although $P_i^{(N)}$ aligns 3D coordinates into $C_N$, $\phi_{\text{pos}}(\tau_{i\to N})$ informs self-attention about each view's optical axis and parallax baseline, stabilizing multi-view geometric fusion.
+
+\subsection{Transformer Depth, Variable-Window Training, and Spatial Resolution}
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Transformer Depth (2L $\to$ 4L):} Under Fixed $N{=}5$ training, deepening the encoder from 2L to 4L improves stem-axis angle ($15.3^\circ \to 14.2^\circ$) and 8-Corner error ($16.13 \to 15.43\,$mm).
+    \item \textbf{Fixed vs.\ Variable-Window ($k \in [1,5]$):} Training with variable sequence lengths improves every volumetric and localization metric at 4L: IoU rises from $0.646 \to 0.663$, IoU@0.50 from $95.9\% \to 97.1\%$, pedicel error drops from $6.09 \to 5.77\,$mm, and gripper width error drops from $7.30 \to 6.44\,$mm, while enabling monotonic zero-shot scaling across $N \in \{1, 3, 5\}$ views from a single checkpoint (Fig.~\ref{fig:view_scaling}).
+    \item \textbf{Resolution \& Grid Scaling ($64{\times}64$ 4L vs.\ $128{\times}128$ 8L):} Scaling visual crops to $128{\times}128$ with an $8{\times}8$ spatial grid and 8 Transformer layers sharpens calyx/orientation metrics (Stem $15.0^\circ \to 14.2^\circ$, Pedicel $5.63 \to 5.53\,$mm, 8-Corner $15.23 \to 14.93\,$mm in the final refit) with a minor trade-off in lateral gripper width ($5.88 \to 6.26\,$mm) and $+0.59$M parameters.
+\end{itemize}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.96\textwidth,height=3.2cm,keepaspectratio]{figures/fig3_view_scaling.png}
+  \caption{Zero-shot inference scaling across $N \in \{1, 3, 5\}$ views on the same $1{,}668$ test windows using single variable-window checkpoints (\texttt{Var-Win 4L} vs.\ \texttt{Var-Win 8L}, 3-seed mean $\pm$ std).}
+  \label{fig:view_scaling}
+\end{figure*}
+
+\subsection{Calyx-Visibility \& Reference-View Occlusion Recovery}
+Table~\ref{tab:calyx} and Figs.~\ref{fig:calyx_recovery}--\ref{fig:qualitative_calyx} present the real-data calyx-occlusion stratification (\texttt{evaluate\_calyx\_protocol.py}). When the calyx is occluded in reference view $C_N$ but visible in $\ge 1$ auxiliary view ($N{=}556$, $33.3\%$ of all test windows), single-shot $N{=}1$ degrades to $9.94\pm 0.31\,$mm pedicel error and $24.3\pm 0.4^\circ$ stem-axis error. In contrast, our final Var-Win 8L Transformer recovers the occluded calyx from auxiliary views, cutting pedicel error by \textbf{37.9\%} ($9.94 \to 6.17\pm 0.05\,$mm) and stem-axis error by \textbf{6.8$^\circ$} ($24.3^\circ \to 17.5\pm 0.3^\circ$), while raising IoU@0.50 from 83.6\% to 95.4\% (96.3\% for Var-Win 4L).
+
+Performance peaks when multiple viewpoints observe both the pedicel and calyx across a wide camera baseline (e.g., 150--200\,mm): wider inter-view parallax naturally provides geometrically distinct perspectives that simultaneously constrain 3D fruit dimensions ($d_x, d_y, d_z$) and calyx/stem orientation. When all 5 views observe the calyx ($\approx 17\%$ of windows), Var-Win 8L reaches \textbf{100.0\% IoU@0.50}, \textbf{4.19$\pm$0.08\,mm} pedicel error, and \textbf{10.8$\pm$0.7$^\circ$} stem error. Fig.~\ref{fig:qualitative_calyx} illustrates these regimes qualitatively, showing how multi-view attention recovers an occluded calyx in $C_5$ from auxiliary views (Row~1) and maintains tight 3D OBB and pedicel alignment across wide-baseline scans even under heavy foreground stem occlusion (Rows~3--4). These empirical observations directly support our primary hypothesis.
+
+\begin{table}[!t]
+\centering
+\caption{Calyx-Visibility \& Reference-View Occlusion Recovery (3-seed $\text{mean}\pm\text{std}$). Refit models use \texttt{train+val} (45 ep).}
+\label{tab:calyx}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\linewidth}{l X c c c c}
+\toprule
+\textbf{Regime} & \textbf{Model} & \textbf{IoU} & \textbf{IoU@.5} & \textbf{Ped (mm)} & \textbf{Stem ($^\circ$)} \\
+\midrule
+$C_N$ Occ. & $N{=}1$ Single & 0.586 & 83.6\% & 9.94$\pm$0.31 & 24.3$\pm$0.4 \\
+($\ge 1$ aux, & Var-Win 4L & \textbf{0.639} & \textbf{96.3\%} & 6.31$\pm$0.13 & 19.0$\pm$0.4 \\
+$\approx 33\%$) & Var-Win 8L & 0.634 & 95.4\% & \textbf{6.17$\pm$0.05} & \textbf{17.5$\pm$0.3} \\
+\midrule
+$C_N$ Vis. & $N{=}1$ Single & 0.645 & 89.2\% & 5.93 & 14.2 \\
+($\approx 61\%$) & Var-Win 4L & \textbf{0.684} & 97.9\% & 5.03$\pm$0.23 & 12.5$\pm$0.3 \\
+ & Var-Win 8L & 0.680 & \textbf{98.8\%} & \textbf{4.88$\pm$0.09} & \textbf{12.1$\pm$0.4} \\
+\midrule
+Exact 5 & Var-Win 4L & 0.699 & 99.5\% & 4.64$\pm$0.34 & 12.0$\pm$0.6 \\
+($\approx 17\%$) & Var-Win 8L & \textbf{0.707} & \textbf{100.0\%} & \textbf{4.19$\pm$0.08} & \textbf{10.8$\pm$0.7} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure*}[!t]
+  \centering
+  \begin{subfigure}[b]{\textwidth}
+    \centering
+    \includegraphics[width=0.96\linewidth,height=3.1cm,keepaspectratio]{figures/fig4a_calyx_view_scaling.png}
+    \caption{Performance stratified by exact number of calyx-visible views in the 5-frame window ($0 \to 5$).}
+    \label{fig:calyx_exact}
+  \end{subfigure}
+  \\[3pt]
+  \begin{subfigure}[b]{0.95\textwidth}
+    \centering
+    \includegraphics[width=0.92\linewidth,height=3.2cm,keepaspectratio]{figures/fig4b_occlusion_recovery.png}
+    \caption{Reference-View Occlusion Recovery ($C_5$ calyx occluded, $N{=}556$) vs.\ $C_5$ visible ($N{=}1{,}023$) on train-split checkpoints (\texttt{Var-Win 4L} vs.\ $N{=}1$; final \texttt{train+val} refits improve further in Table~\ref{tab:calyx}).}
+    \label{fig:calyx_recov_bar}
+  \end{subfigure}
+  \caption{Calyx-visibility stratification and reference-view occlusion recovery (3-seed mean $\pm$ std). Multi-view attention maintains high IoU@0.50 and sharp pedicel localization even when the calyx is completely hidden in anchor view $C_5$.}
+  \label{fig:calyx_recovery}
+\end{figure*}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.92\textwidth,height=7.2cm,keepaspectratio]{figures/fig5_128_L8_qualitative_calyx_recovery.png}
+  \caption{\textbf{Qualitative Multi-View 3D OBB Predictions by Calyx Visibility (Test Set, 200\,mm Baseline):} Ground truth (green) vs.\ multi-view predictions (red) reprojected across all 5 views (arrows indicate stem axis $+Z$). \textbf{Row~1 ($C_5$ Occluded):} Multi-view attention recovers the calyx from Views~1--4 despite complete calyx occlusion in $C_5$, improving over $N{=}1$ from IoU $0.45 \to 0.72$, pedicel error $8.7 \to 4.4\,$mm, and stem angle $28.8^\circ \to 12.5^\circ$. \textbf{Row~2 (Partial Calyx):} Cuts stem-axis error from $37.7^\circ$ to $13.7^\circ$. \textbf{Rows~3--4 (5/5 Calyx Views):} Wide-baseline views jointly observing the pedicel and calyx yield tight 3D extent and orientation estimates even under foreground stem occlusion (Row~4: IoU $0.75$, pedicel $3.3\,$mm, stem $1.7^\circ$).}
+  \label{fig:qualitative_calyx}
+\end{figure*}
+
+% =========================================================================
+\section{Failure Analysis and Limitations}
+\label{sec:limitations}
+
+\textbf{Classical Baseline Failure Modes:}
+Diagnostic inspection of \texttt{evaluate\_classical\_obb.py} revealed three structural failure modes: (1) \textit{missing back hemisphere}, where depth observes only the front shell and systematically collapses $d_x$ while pulling the estimated centroid toward the camera even under oracle pedicel supervision (Appendix~\ref{app:pipeline_viz}, Fig.~\ref{fig:app_classical_fail}); (2) \textit{touching occluders}, where crossing stems or leaves within 6--8\,mm of the fruit body merge into the largest DBSCAN cluster; and (3) \textit{image-border clipping}, where heavily clipped fruits retain sparse unique body points despite passing raw visibility thresholds.
+
+\textbf{Neural Failure Modes and System Limitations:}
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+    \item \textbf{Unobserved Calyx Across All Views ($\approx 6\%$ of windows):} When the calyx is completely hidden across all 5 viewpoints, no visual or geometric cue disambiguates the stem axis on near-spherical bola tomatoes, leaving residual orientation error bounded by fruit-shape priors.
+    \item \textbf{Top-Down Viewing Singularity ($+\mathbf{z}_{\text{obj}} \parallel \mathbf{v}_{\text{cam}}$):} When camera $C_N$ views a tomato nearly straight down along the stem axis, the camera-facing ray $\mathbf{v}_{\text{cam}} = -\mathbf{t}/\|\mathbf{t}\|_2$ becomes collinear with $+\mathbf{z}_{\text{obj}}$ ($|\mathbf{v}_{\text{cam}}^\top \mathbf{z}_{\text{obj}}| \to 1$). In Eq.~\eqref{eq:rcanon}, the orthogonal projection defining $+\mathbf{x}_{\text{obj}}$ vanishes and triggers a discontinuous fallback ($|\mathbf{v}_{\text{cam}}^\top \mathbf{z}_{\text{obj}}| > 0.99$), making the canonical $XY$ frame and dynamic OBB extents $(d_x, d_y)$ ambiguous near nadir viewpoints.
+    \item \textbf{Upstream Detection \& Pose-Prior Assumptions:} Training and evaluation use raycast GT-projected masks and COLMAP relative poses $\tau_{i\to N}$. Real-world deployment requires a real-time 2D instance segmenter/tracker (e.g., YOLO-seg + ByteTrack) and robot forward kinematics or VIO for $\tau_{i\to N}$; sensitivity to noisy masks and kinematic drift remains to be benchmarked directly.
+    \item \textbf{Dataset Scale and Scope Trade-Offs:} Although $1{,}668$ test windows provide strong viewpoint diversity, the dataset comprises 27 unique physical tomatoes (4 held-out test fruits). Generalization to novel cultivars, dense occluded trusses, and varying greenhouse illumination requires expanding physical instance diversity. Furthermore, controlled early-fusion ($[X,Y,Z,R,G,B]$ PointNet), local-frame ($P_i^{(i)}$), and synthetic depth/pose noise stress tests were deferred in favor of the real-data calyx-occlusion, variable-window, and resolution-scaling studies reported here; we make no empirical claims on those untested axes.
+\end{enumerate}
+
+% =========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+We formulated, implemented, and empirically validated a Two-Stream Late-Fusion Multi-View Transformer as a feed-forward Phase-1 3D pose initializer for robotic tomato harvesting. Each component of the architecture fulfills a complementary perception strategy: the spatial-preserving 2D visual stream extracts fine calyx and sepal orientation cues independent of stereo noise, the shared-centroid 3D PointNet stream anchors metric translation and full-body extents in reference frame $C_N$, and the pose-conditioned Transformer enforces multi-view geometric coherence across viewpoints. Evaluated across $1{,}668$ multi-baseline test windows, this decoupled design achieves 97.6\% IoU@0.50, 5.53\,mm pedicel error, and 14.2$^\circ$ stem-axis error, while cutting reference-view occluded pedicel error by 37.9\% and stem-axis error by 6.8$^\circ$ relative to a matched single-shot baseline.
+
+While these results validate the core multi-view initialization strategy, performance can be advanced further by expanding physical-instance training diversity, replacing the ImageNet ResNet-18 visual stream with stronger dense self-supervised foundation backbones such as DINOv3 \cite{simeoni2025dinov3}, and extending the architecture toward an initialize-and-track paradigm (akin to FoundationPose \cite{wen2024foundationpose} or autoregressive next-token pose prediction) that continuously refines the 3D pose state over streaming frames rather than re-initializing from scratch. Immediate thesis steps will couple this initializer with an upstream real-time instance tracker, benchmark robustness to robot kinematic pose drift, and quantify convergence speedup when warm-starting downstream GA+Soft-Rasterization or bimanual grasp-planning modules.
+
+% =========================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+% =========================================================================
+\onecolumn
+\appendices
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\section{Data Pipeline, Input Streams, and Diagnostic Visualizations}
+\label{app:pipeline_viz}
+
+This appendix documents the geometric verification of our raycast mask generation, two-stream inputs, $N$-ring pedicel--calyx reference generation, camera-facing $+X$ dynamic 3D OBB canonicalization, synchronized 2D+3D training augmentations, and the classical front-shell failure mode.
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[height=10.5cm,keepaspectratio]{figures/scene_rendering.png}
+  \caption{\textbf{Occlusion-Aware Scene Raycasting (\texttt{scene\_projector.py}):} Left: projected visible instance masks (body + calyx) with instance IDs and computed visibility ratios overlaid on two stereo viewpoints of a greenhouse cluster. Right: corresponding rendered metric Z-buffers (meters) used to resolve inter-fruit occlusions prior to per-instance cropping and point-cloud extraction.}
+  \label{fig:app_scene_render}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/app_fig1_visual_stream.png}
+  \caption{\textbf{Stream 1 (Visual Input):} Five masked RGB crops (\texttt{Ctx 0}--\texttt{3} and reference anchor \texttt{REF ($C_N$)}) extracted for instance \texttt{tom\_0}, annotated with each view's relative camera translation $\mathbf{t}_{i\to N}$ (mm) and normalized angular crop scale. Context views capture complementary viewpoints around the fruit body and calyx even under partial occlusion (e.g., \texttt{Ctx 2}--\texttt{3}).}
+  \label{fig:app_visual}
+\end{figure}
+
+\clearpage
+
+\begin{figure}[!ht]
+  \centering
+  \begin{subfigure}[b]{0.55\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.6cm,keepaspectratio]{figures/app_fig2_geom_stream.png}
+    \caption{Multi-view camera frustums ($\tau_{i\to N}$) and fused $C_N$-aligned point clouds $P_i^{(N)}$ (color-coded per view).}
+    \label{fig:app_geom}
+  \end{subfigure}
+  \hfill
+  \begin{subfigure}[b]{0.42\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.6cm,keepaspectratio]{figures/app_fig3_nring_align.png}
+    \caption{$N$-ring PCA alignment (28 rings) anchoring the origin at the pedicel--calyx joint (blue) with $+Z$ up the stem.}
+    \label{fig:app_nring}
+  \end{subfigure}
+  \caption{\textbf{Stream 2 (Geometric Input) and Ground-Truth Reference Alignment:} (a) Open3D verification of the 5 stereo camera frustums and their corresponding depth point clouds transformed explicitly into reference frame $C_N$ via Eq.~\eqref{eq:cN_transform}. (b) $N$-ring PCA alignment (\texttt{T\_align.json}) establishing a repeatable pedicel--calyx origin and stem-axis $+Z$ (blue arrow) independent of detachment-cavity depth.}
+  \label{fig:app_stream2_align}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \begin{subfigure}[b]{0.44\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.6cm,keepaspectratio]{figures/app_fig4_bbox_3d.png}
+    \caption{3D verification in $C_N$: camera-facing $+X$ ray (red arrow / black line from $C_N$), stem $+Z$ (blue), aligned mesh wireframe, fused points, and tight dynamic OBB (green).}
+    \label{fig:app_bbox_3d}
+  \end{subfigure}
+  \hfill
+  \begin{subfigure}[b]{0.53\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.6cm,keepaspectratio]{figures/app_fig5_bbox_2d.jpg}
+    \caption{2D perspective projection onto the $C_N$ crop via \texttt{bbox\_rays[-1]}: camera-locked $+X$ front face (red), sampled body vertices (cyan), and pedicel joint $t_{\text{align}}$ (yellow star).}
+    \label{fig:app_bbox_2d}
+  \end{subfigure}
+  \caption{\textbf{Camera-Facing $+X$ Canonicalized 3D OBB Verification (\texttt{tom\_1}):} Both 3D (left) and 2D perspective (right) checks confirm that $R_{\text{canon}}$ locks $+X$ toward camera $C_N$ (resolving $360^\circ$ stem-axis yaw symmetry), places the pedicel origin at $t_{\text{align}}$, and tightly bounds the fruit body so $\hat{d}_y$ directly encodes parallel-jaw gripper opening width.}
+  \label{fig:app_bbox}
+\end{figure}
+
+\clearpage
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[height=10.0cm,keepaspectratio]{figures/fig6_64_augmentation_sanity_check_idx0.png}
+  \caption{\textbf{Synchronized 2D+3D Augmentation Verification (\texttt{tom\_0}):} Top to bottom: original window, foreground-only window-consistent color jitter (masked background strictly zero), $+35^\circ$ in-plane roll + jitter, and $-35^\circ$ in-plane roll + jitter. Reprojected 3D OBB wireframes (green) and stem-axis vectors (yellow) remain geometrically consistent across all 5 views.}
+  \label{fig:app_aug}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[height=7.2cm,keepaspectratio,trim={260px 0 260px 42px},clip]{figures/classical_oracle_pca_obb.png}
+  \caption{\textbf{Classical Baseline Failure Mode (Hybrid Classical + Oracle Pedicel):} Even when the oracle pedicel (orange sphere, yellow stem points, blue $+Z$ axis) recovers accurate orientation, fitting 2\%--98\% quantiles strictly to the visible front-shell body points (blue) underestimates depth thickness $d_x$ (red wireframe vs.\ true green OBB) and pulls the estimated body centroid (red sphere) toward the camera relative to the ground-truth centroid (green sphere).}
+  \label{fig:app_classical_fail}
+\end{figure}
+
+\end{document}
