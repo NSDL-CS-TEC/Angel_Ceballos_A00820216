@@ -1,10 +1,10 @@
 # Two-Stream Multi-View Transformer: Architecture, Training & Experimental Summary
 
-This document specifies the model architectures (`src/two_stream_model.py`), training and augmentation pipelines (`src/train_eval_n1.py`, `src/train_eval_n5.py`), evaluation protocols (`src/evaluate_classical_obb.py`, `src/evaluate_calyx_protocol.py`), and complete 3-seed benchmark results developed on top of the data pipeline (`two_stream_dataset_spec.md`) and 12-parameter OBB loss/metrics (`metrics_and_loss_summary.md`).
+This document specifies the model architectures (`src/two_stream_model.py`), exact parameter counts, training and augmentation pipelines (`src/train_eval_n1.py`, `src/train_eval_n5.py`), evaluation protocols (`src/evaluate_classical_obb.py`, `src/evaluate_calyx_protocol.py`), and complete 3-seed benchmark results developed on top of the data pipeline (`docs/two_stream_dataset_spec.md`) and 12-parameter OBB loss/metrics (`docs/metrics_and_loss_summary.md`).
 
 ---
 
-## 1. Model Architecture (`src/two_stream_model.py`)
+## 1. Model Architecture & Parameter Counts (`src/two_stream_model.py`)
 
 Both the single-shot baseline (`SingleShotTwoStreamNet`, $N=1$) and the multi-view transformer (`MultiViewTwoStreamNet`, $N$ views) share the same per-view Two-Stream encoder and 12-parameter pose regression heads.
 
@@ -12,7 +12,7 @@ Both the single-shot baseline (`SingleShotTwoStreamNet`, $N=1$) and the multi-vi
 
 | Module | Input | Architecture & Design Details | Output |
 | :--- | :--- | :--- | :--- |
-| **`VisualStream`** | `rgb` `(B, 3, H, W)` + `bbox_rays` `(B, 4)` | ImageNet-pretrained ResNet-18 with `maxpool = nn.Identity()` (preserves 2× spatial resolution). Spatial-preserving 1×1 conv + flatten (`4×4` grid $\to$ `Conv2d(512, 32, 1)` = 512-d for `64×64`; `8×8` grid $\to$ `Conv2d(512, 16, 1)` = 1024-d for `128×128`) concatenated with `ray_mlp` (`4 → 32 → 32`) $\to$ Linear + LayerNorm + GELU. | `f_vis` `(B, 128)` |
+| **`VisualStream`** | `rgb` `(B, 3, H, W)` + `bbox_rays` `(B, 4)` | ImageNet-pretrained ResNet-18 (`11,176,512` params, `maxpool = nn.Identity()`). Spatial-preserving 1×1 conv + flatten (`4×4` grid $\to$ `Conv2d(512, 32, 1)` = 512-d for `64×64`; `8×8` grid $\to$ `Conv2d(512, 16, 1)` = 1024-d for `128×128`) concatenated with `ray_mlp` (`4 → 32 → 32`) $\to$ Linear + LayerNorm + GELU. | `f_vis` `(B, 128)` |
 | **`PointNetStream`** | `pcd_cN` `(B, M, 3)` | Centers points on $\bar{\mathbf{p}}$ (per-view mean for $N=1$; shared cross-view $\bar{\mathbf{p}}_{\text{global}} = \text{mean}_{v,m}(\mathbf{p}_{v,m})$ for $N>1$ via `p_bar_override` so multi-view 3D extents are preserved), adds $1.5\text{ mm}$ Gaussian jitter in training, scales by fixed `/ 50.0` mm (preserving metric fruit size), passes through shared MLP (`3 → 64 → 128 → 256`) + max-pool, and concatenates $\bar{\mathbf{p}} / 1000.0$ $\to$ Linear + LayerNorm + GELU. | `f_geo` `(B, 128)` |
 | **`TwoStreamEncoder`** | `f_vis`, `f_geo` | Applies mutually exclusive **Modality Dropout** ($p=0.15$ total: 7.5% drop RGB, 7.5% drop PointNet, never both) during training, then fuses `[f_vis, f_geo]` via LayerNorm + MLP (`256 → 256 → 128`, `fusion_dropout=0.20`). | `f_fused` `(B, 128)` |
 
@@ -26,19 +26,30 @@ Given a variable-length window of $k \in \{1, \dots, N\}$ views aligned to refer
 4. **Cross-View Self-Attention:** Pre-LN `TransformerEncoder` (`d_model=128`, `nhead=4`, `dim_feedforward=256`, `dropout=0.15`, `L ∈ {2, 4, 8}` layers).
 5. **Reference Readout & Heads (`PoseRegressionHeads`):** Reads out the final reference token `tokens[:, -1]` and predicts the 15 unconstrained outputs mapped to the 12 OBB parameters (`delta_t` added to $\bar{\mathbf{p}}_{\text{global}}$, `r6d` bias-initialized to identity `[1,0,0,0,1,0]`, `dims` bias-initialized near `45 mm`, and `bbox_offset`).
 
+### 1.3 Trainable Parameter Counts & Checkpoint Sizes
+
+| Model Variant | Trainable Parameters | Checkpoint Size (`.pt`, fp32) |
+| :--- | :---: | :---: |
+| `SingleShotTwoStreamNet` (`N=1`, `64×64`, `4×4`) | `11,473,743` (**11.47M**) | ~46.0 MB |
+| `MultiViewTwoStreamNet` (`N=5`, `2L`, `64×64`, `4×4`) | `11,748,559` (**11.75M**) | ~47.1 MB |
+| `MultiViewTwoStreamNet` (`N=5`, `4L`, `64×64`, `4×4`) | `12,013,519` (**12.01M**) | 48.2 MB |
+| `MultiViewTwoStreamNet` (`N=5`, `8L`, `128×128`, `8×8`) | `12,600,751` (**12.60M**) | 50.5 MB |
+
 ---
 
-## 2. Training, Regularization & Augmentation Pipeline
+## 2. Training, Regularization & Compute Specification
 
 | Component | Setting | Rationale |
 | :--- | :--- | :--- |
 | **Optimizer & Differential LR** | AdamW (`lr=3e-4`, `weight_decay=1e-3`, ResNet-18 backbone scaled by `0.33×`) | Prevents early drift of ImageNet features while heads and Transformer adapt rapidly. |
 | **LR Schedule** | 3-epoch linear warmup + Cosine Annealing | Stabilizes early `r6d` / Transformer gradients across seeds. |
+| **Batch Size & Steps / Epochs** | `N=1`: batch size `32` (`63` steps/ep, `50` ep). `N=5`: batch size `16` (`125` steps/ep @ `2,000` windows/ep; `50` ep for `64×64`, `70` ep for `128×128`, `45` ep for `train+val` refit). | Balances GPU memory with stable gradient estimates per epoch. |
 | **Composite Loss** | Smooth-$L_1$ ($\beta=2.0$) on `t_mm`, `dims_mm`, `bbox_offset_mm` + `atan2` Geodesic $SO(3)$ (`w_r=10.0`) | Balances radian rotation error against millimeter translation/dimension errors. |
 | **Foreground-Only Color Jitter** | GPU-vectorized, window-consistent (`jitter_p=0.75`): $\pm 55^\circ$ Rodrigues hue rotation, brightness `0.65–1.35`, saturation `0.40–1.50`, random grayscale (`p=0.15`), per-view exposure `0.85–1.15`, noise $\sigma=0.02$; strict `0.0` background preserved | Bridges ripe red / unripe green appearance shifts without corrupting masked black backgrounds. |
 | **2D+3D Consistent Roll Aug** | Random in-plane roll $\theta \in [-35^\circ, +35^\circ]$ (`roll_p=0.75`) applied simultaneously to RGB crops, `bbox_rays`, `pcd_cN`, `tau_iN`, `gt_t_mm`, and `gt_r6d` (with `+X` re-canonicalization) | Expands stem-angle diversity while preserving exact 2D–3D projective geometry. |
 | **Variable-Window Training** | `--min_train_views 1`: samples $k \sim \mathcal{U}\{1, \dots, 5\}$ per batch (always keeping $C_N$) | Acts as structural view-dropout regularization and enables zero-shot inference at any $k \in \{1 \dots 5\}$. |
-| **Checkpoint Selection & Refit** | `min(ValLoss)` on train/val split (`50`–`70` ep); final `--merge_val` refit merges `val` into `train` (`46` instances, `45` ep) and saves final-epoch weights `final_n5_seed{s}.pt` | Strict model selection on `val` first, followed by full-data refit once hyperparameters are locked. |
+| **Checkpoint Selection & Refit** | `min(ValLoss)` on train/val split (`38` train / `8` val); final `--merge_val` refit merges `val` into `train` (`46` instances, `45` ep) and saves `final_n5_seed{s}.pt` | Strict model selection on `val` first, followed by full-data refit once hyperparameters are locked. |
+| **Hardware & Wall-Clock Time** | Single **NVIDIA GeForce RTX 3060 (12 GB VRAM)**: ~6.8 min/seed (`4L`, `64×64`, 45 ep), ~12.7 min/seed (`8L`, `128×128`, 45 ep) | Reproducible on a single consumer GPU in under 40 minutes for 3 seeds. |
 | **Reproducibility** | Fixed seeds (`42, 123, 999`) + per-worker `seed_worker` RNG reseeding | Eliminates multi-worker dataset sampling duplication. |
 
 ---
