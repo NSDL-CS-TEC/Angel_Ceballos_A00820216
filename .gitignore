@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+#Data files
+data_64/
+data_128/
+*.ipynb
+runs/
+*.pt
